@@ -1,0 +1,4 @@
+data/
+dist/
+*.local.txt
+__pycache__/

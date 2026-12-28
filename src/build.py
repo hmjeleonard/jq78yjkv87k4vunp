@@ -2,13 +2,63 @@
 """Portable builder: official Israel GTFS zip -> small city packs (JSON.gz).
 Stdlib only, runs anywhere. No secrets, no personal data.
 """
-import csv, gzip, hashlib, io, json, os, re, sys, urllib.request, zipfile
+import csv, gzip, hashlib, io, json, os, re, sys, time, traceback, urllib.error, urllib.request, zipfile
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone, datetime
 
 FEED_URL = os.environ.get("FEED_URL", "https://gtfs.mot.gov.il/gtfsfiles/israel-public-transportation.zip")
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "30"))
 CITY_RE = re.compile(r"עיר:\s*(.*?)\s*רציף:")
+
+def log(*a):
+    print("[build]", *a, flush=True)
+
+def download(url, tmp):
+    last = None
+    for attempt in range(1, 4):
+        try:
+            log(f"download attempt {attempt}/3: {url}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 data-pack-builder/1.1", "Accept-Encoding": "identity"})
+            t0 = time.time(); got = 0
+            with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+                log("HTTP", r.status, "content-length", r.headers.get("Content-Length"), "type", r.headers.get("Content-Type"))
+                while chunk := r.read(1 << 20):
+                    f.write(chunk); got += len(chunk)
+                    if got % (32 << 20) < (1 << 20):
+                        log(f"downloaded {got/1e6:.0f} MB in {time.time()-t0:.0f}s")
+            size = os.path.getsize(tmp)
+            log(f"download done: {size} bytes in {time.time()-t0:.1f}s")
+            if size < 50_000_000:
+                raise IOError(f"file too small: {size} bytes, probably an error page")
+            if not zipfile.is_zipfile(tmp):
+                raise IOError("downloaded file is not a zip")
+            return size
+        except Exception as e:
+            last = e
+            log(f"download failed attempt {attempt}: {type(e).__name__}: {e}")
+            if attempt < 3: time.sleep(10 * attempt)
+    raise last
+
+def fetch_feed(url):
+    os.makedirs("data", exist_ok=True)
+    tmp = "data/feed.zip.tmp"
+    urls = [url]
+    # fallback: Hasadna public archive of the same official file
+    today = datetime.now(timezone.utc).date()
+    for back in range(0, 4):
+        d = today - timedelta(days=back)
+        urls.append(f"https://openbus-stride-public.s3.eu-west-1.amazonaws.com/gtfs_archive/{d:%Y/%m/%d}/israel-public-transportation.zip")
+    errors = []
+    for u in urls:
+        try:
+            download(u, tmp)
+            os.replace(tmp, "data/feed.zip")
+            log("using feed from", u)
+            return "data/feed.zip"
+        except Exception as e:
+            errors.append(f"{u} -> {type(e).__name__}: {e}")
+            log("source failed, trying next")
+    raise SystemExit("ALL FEED SOURCES FAILED:\n" + "\n".join(errors))
 
 def rows(z, name):
     with z.open(name) as f:
@@ -23,19 +73,17 @@ def slug(city):
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else "data/israel-public-transportation.zip"
     out = sys.argv[2] if len(sys.argv) > 2 else "dist"
+    log("start", date.today().isoformat(), "window", WINDOW_DAYS)
     if src.startswith("http"):
-        os.makedirs("data", exist_ok=True)
-        tmp = "data/feed.zip.tmp"
-        req = urllib.request.Request(src, headers={"User-Agent": "data-pack-builder/1.0"})
-        with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
-            while chunk := r.read(1 << 20): f.write(chunk)
-        os.replace(tmp, "data/feed.zip"); src = "data/feed.zip"
+        src = fetch_feed(src)
+    log("feed size", os.path.getsize(src))
     os.makedirs(out, exist_ok=True)
     z = zipfile.ZipFile(src)
     names = set(z.namelist())
     for req in ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "calendar.txt"):
         if req not in names: raise SystemExit(f"missing {req}")
 
+    log("reading stops")
     stops, no_city = {}, 0
     for r in rows(z, "stops.txt"):
         m = CITY_RE.search(r.get("stop_desc") or "")
@@ -44,6 +92,8 @@ def main():
         stops[r["stop_id"]] = [r["stop_code"], r["stop_name"], city,
                                round(float(r["stop_lat"]), 6), round(float(r["stop_lon"]), 6)]
 
+    log("stops", len(stops), "no_city", no_city)
+    log("reading routes")
     routes = {r["route_id"]: [r["agency_id"], r["route_short_name"], r["route_long_name"],
                               r["route_type"], r["route_color"]] for r in rows(z, "routes.txt")}
 
@@ -58,6 +108,8 @@ def main():
         svc_idx[r["service_id"]] = len(services)
         services.append([mask, r["start_date"], r["end_date"]])
 
+    log("routes", len(routes), "services", len(services))
+    log("reading trips")
     trips_meta, wheelchair = {}, Counter()
     for r in rows(z, "trips.txt"):
         wheelchair[r.get("wheelchair_accessible") or ""] += 1
@@ -78,6 +130,8 @@ def main():
             pat_idx[key] = len(patterns); patterns.append([route_id, direction, stop_ids])
         start = lst[0][2]
         trips.append([pat_idx[key], svc, start, [t - start for _, _, t in lst], wc])
+    log("trips in window meta", len(trips_meta))
+    log("reading stop_times")
     n_stop_times = 0
     for r in rows(z, "stop_times.txt"):
         n_stop_times += 1
@@ -88,6 +142,8 @@ def main():
             cur.append((int(r["stop_sequence"]), r["stop_id"], secs(r["departure_time"])))
     if cur_id is not None: flush(cur_id, cur)
 
+    log("stop_times", n_stop_times, "trips", len(trips), "patterns", len(patterns))
+    # validation
     # validation: refuse to publish a broken pack set
     assert len(stops) > 20000, len(stops)
     assert len(routes) > 1000, len(routes)
@@ -114,11 +170,12 @@ def main():
                 "trips": [[remap[trips[i][0]]] + trips[i][1:] for i in trip_ids]}
         raw = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode()
         path = os.path.join(out, name)
-        with gzip.open(path, "wb", compresslevel=9) as f: f.write(raw)
+        with gzip.open(path, "wb", compresslevel=6) as f: f.write(raw)
         return {"file": name, "label": label, "bytes": os.path.getsize(path),
                 "raw_bytes": len(raw), "trips": len(trip_ids), "stops": len(used_stops),
                 "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}
 
+    log("writing packs, cities", len(city_trips), "intercity trips", len(intercity))
     packs = [write_pack("intercity.json.gz", intercity, "בין־עירוני")]
     for city in sorted(city_trips, key=lambda c: -len(city_trips[c])):
         packs.append(write_pack(f"city-{slug(city)}.json.gz", city_trips[city], city))
@@ -138,4 +195,11 @@ def main():
     for p in packs[:8]: print(p["label"], p["bytes"], p["trips"], p["stops"])
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc()
+        log("FAILED with exception above")
+        sys.exit(1)

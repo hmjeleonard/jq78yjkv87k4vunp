@@ -93,6 +93,8 @@ def main():
                                round(float(r["stop_lat"]), 6), round(float(r["stop_lon"]), 6)]
 
     log("stops", len(stops), "no_city", no_city)
+    agencies = {r["agency_id"]: r["agency_name"] for r in rows(z, "agency.txt")} if "agency.txt" in names else {}
+    log("agencies", len(agencies))
     log("reading routes")
     routes = {r["route_id"]: [r["agency_id"], r["route_short_name"], r["route_long_name"],
                               r["route_type"], r["route_color"]] for r in rows(z, "routes.txt")}
@@ -115,7 +117,8 @@ def main():
         wheelchair[r.get("wheelchair_accessible") or ""] += 1
         if r["service_id"] in svc_idx:
             trips_meta[r["trip_id"]] = (r["route_id"], r["direction_id"],
-                                        svc_idx[r["service_id"]], r.get("wheelchair_accessible") or "0")
+                                        svc_idx[r["service_id"]], r.get("wheelchair_accessible") or "0",
+                                        r.get("trip_headsign") or "")
 
     # stream stop_times grouped by trip
     patterns, pat_idx, trips = [], {}, []
@@ -124,10 +127,10 @@ def main():
         if tid not in trips_meta or len(lst) < 2: return
         lst.sort()
         stop_ids = [s for _, s, _ in lst]
-        route_id, direction, svc, wc = trips_meta[tid]
+        route_id, direction, svc, wc, headsign = trips_meta[tid]
         key = (route_id, direction, tuple(stop_ids))
         if key not in pat_idx:
-            pat_idx[key] = len(patterns); patterns.append([route_id, direction, stop_ids])
+            pat_idx[key] = len(patterns); patterns.append([route_id, direction, stop_ids, headsign])
         start = lst[0][2]
         trips.append([pat_idx[key], svc, start, [t - start for _, _, t in lst], wc])
     log("trips in window meta", len(trips_meta))
@@ -162,12 +165,16 @@ def main():
         remap = {p: i for i, p in enumerate(used_pats)}
         used_stops = sorted({s for p in used_pats for s in patterns[p][2]})
         used_routes = sorted({patterns[p][0] for p in used_pats})
+        used_svc = sorted({trips[i][1] for i in trip_ids})
+        svc_remap = {v: i for i, v in enumerate(used_svc)}
+        used_ag = sorted({routes[r][0] for r in used_routes})
         pack = {"label": label, "built": today.isoformat(), "window_days": WINDOW_DAYS,
                 "stops": {s: stops[s] for s in used_stops},
                 "routes": {r: routes[r] for r in used_routes},
-                "services": services,
+                "agencies": {a: agencies.get(a, "") for a in used_ag},
+                "services": [services[v] for v in used_svc],
                 "patterns": [patterns[p] for p in used_pats],
-                "trips": [[remap[trips[i][0]]] + trips[i][1:] for i in trip_ids]}
+                "trips": [[remap[trips[i][0]], svc_remap[trips[i][1]]] + trips[i][2:] for i in trip_ids]}
         raw = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode()
         path = os.path.join(out, name)
         with gzip.open(path, "wb", compresslevel=6) as f: f.write(raw)

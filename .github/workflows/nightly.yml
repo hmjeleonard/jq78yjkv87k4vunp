@@ -1,0 +1,28 @@
+name: nightly
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: nightly
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build packs
+        run: python3 src/build.py "https://gtfs.mot.gov.il/gtfsfiles/israel-public-transportation.zip" dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="data-$(date -u +%Y%m%d-%H%M)"
+          ls dist/*.json.gz | sort > /tmp/files.txt
+          head -n 600 /tmp/files.txt > /tmp/a.txt
+          tail -n +601 /tmp/files.txt > /tmp/b.txt
+          gh release create "$tag-a" dist/manifest.json $(cat /tmp/a.txt) --title "$tag-a" --notes "חבילות נתונים יומיות"
+          gh release create "$tag-b" dist/manifest.json $(cat /tmp/b.txt) --title "$tag-b" --notes "חבילות נתונים יומיות"

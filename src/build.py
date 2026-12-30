@@ -83,21 +83,41 @@ def main():
     for req in ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "calendar.txt"):
         if req not in names: raise SystemExit(f"missing {req}")
 
+    # station names in Arabic/English from translations.txt, keyed by Hebrew stop_name
+    names_ar, names_en = {}, {}
+    if "translations.txt" in names:
+        for r in rows(z, "translations.txt"):
+            if r["lang"] == "AR": names_ar[r["trans_id"]] = r["translation"]
+            elif r["lang"] == "EN": names_en[r["trans_id"]] = r["translation"]
+    log("translations ar", len(names_ar), "en", len(names_en))
+
     log("reading stops")
     stops, no_city = {}, 0
     for r in rows(z, "stops.txt"):
         m = CITY_RE.search(r.get("stop_desc") or "")
         city = m.group(1).strip() if m else ""
         if not city: no_city += 1
+        # [code, name, city, lat, lon, zone_id, name_ar, name_en]
         stops[r["stop_id"]] = [r["stop_code"], r["stop_name"], city,
-                               round(float(r["stop_lat"]), 6), round(float(r["stop_lon"]), 6)]
+                               round(float(r["stop_lat"]), 6), round(float(r["stop_lon"]), 6),
+                               r.get("zone_id") or "",
+                               names_ar.get(r["stop_name"], ""), names_en.get(r["stop_name"], "")]
 
     log("stops", len(stops), "no_city", no_city)
     agencies = {r["agency_id"]: r["agency_name"] for r in rows(z, "agency.txt")} if "agency.txt" in names else {}
     log("agencies", len(agencies))
     log("reading routes")
+    # route_desc appended last: for rail it carries the line number (short_name is empty)
     routes = {r["route_id"]: [r["agency_id"], r["route_short_name"], r["route_long_name"],
-                              r["route_type"], r["route_color"]] for r in rows(z, "routes.txt")}
+                              r["route_type"], r["route_color"], r.get("route_desc") or ""]
+              for r in rows(z, "routes.txt")}
+
+    # fare fields for display only (no payment): price table + zone-pair rules
+    fare_attrs = [[r["fare_id"], r["price"], r["currency_type"], r["transfers"], r.get("transfer_duration") or ""]
+                  for r in rows(z, "fare_attributes.txt")] if "fare_attributes.txt" in names else []
+    fare_rules = [(r["origin_id"], r["destination_id"], r["fare_id"])
+                  for r in rows(z, "fare_rules.txt")] if "fare_rules.txt" in names else []
+    log("fare attributes", len(fare_attrs), "fare rules", len(fare_rules))
 
     today = date.today(); horizon = today + timedelta(days=WINDOW_DAYS)
     services, svc_idx = [], {}
@@ -155,12 +175,18 @@ def main():
 
     # assign trips to city packs + intercity pack
     city_trips, intercity = defaultdict(list), []
+    rail_trips = 0
     for ti, t in enumerate(trips):
         cities = {stops[s][2] for s in patterns[t[0]][2] if stops[s][2]}
         for c in cities: city_trips[c].append(ti)
-        if len(cities) > 1: intercity.append(ti)
+        # rail stations have no city in stop_desc, so rail trips used to fall
+        # between packs entirely; they belong in the intercity pack
+        is_rail = routes[patterns[t[0]][0]][3] == "2"
+        if is_rail: rail_trips += 1
+        if len(cities) > 1 or is_rail or not cities: intercity.append(ti)
+    log("rail trips in window", rail_trips)
 
-    def write_pack(name, trip_ids, label):
+    def write_pack(name, trip_ids, label, inline_fare_rules=True):
         used_pats = sorted({trips[i][0] for i in trip_ids})
         remap = {p: i for i, p in enumerate(used_pats)}
         used_stops = sorted({s for p in used_pats for s in patterns[p][2]})
@@ -168,13 +194,19 @@ def main():
         used_svc = sorted({trips[i][1] for i in trip_ids})
         svc_remap = {v: i for i, v in enumerate(used_svc)}
         used_ag = sorted({routes[r][0] for r in used_routes})
+        pack_zones = {stops[s][5] for s in used_stops if stops[s][5]}
         pack = {"label": label, "built": today.isoformat(), "window_days": WINDOW_DAYS,
                 "stops": {s: stops[s] for s in used_stops},
                 "routes": {r: routes[r] for r in used_routes},
                 "agencies": {a: agencies.get(a, "") for a in used_ag},
                 "services": [services[v] for v in used_svc],
                 "patterns": [patterns[p] for p in used_pats],
-                "trips": [[remap[trips[i][0]], svc_remap[trips[i][1]]] + trips[i][2:] for i in trip_ids]}
+                "trips": [[remap[trips[i][0]], svc_remap[trips[i][1]]] + trips[i][2:] for i in trip_ids],
+                # fare display only: price table in every pack. Zone-pair rules
+                # live only in fare.json.gz: inline they bloated Netivot 59KB->431KB
+                # in the 30.12 lab build, because a city pack carries stops countrywide.
+                "fare_attributes": fare_attrs,
+                "fare_rules": []}
         raw = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode()
         path = os.path.join(out, name)
         with gzip.open(path, "wb", compresslevel=6) as f: f.write(raw)
@@ -183,9 +215,31 @@ def main():
                 "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}
 
     log("writing packs, cities", len(city_trips), "intercity trips", len(intercity))
-    packs = [write_pack("intercity.json.gz", intercity, "בין־עירוני")]
+    packs = [write_pack("intercity.json.gz", intercity, "בין־עירוני", inline_fare_rules=False)]
     for city in sorted(city_trips, key=lambda c: -len(city_trips[c])):
         packs.append(write_pack(f"city-{slug(city)}.json.gz", city_trips[city], city))
+
+    # separate optional fare pack: all zone-pair rules, compact indexes.
+    # Downloaded only when fare display is needed, not with every city pack.
+    if fare_rules:
+        zones = sorted({o for o, _, _ in fare_rules} | {d for _, d, _ in fare_rules},
+                       key=lambda x: int(x) if x.isdigit() else 0)
+        zi = {z: i for i, z in enumerate(zones)}
+        fare_ids = sorted({f for _, _, f in fare_rules})
+        fi = {f: i for i, f in enumerate(fare_ids)}
+        by_origin = defaultdict(list)
+        for o, d, f in fare_rules: by_origin[zi[o]].append([zi[d], fi[f]])
+        fare_pack = {"label": "מחירי נסיעה", "built": today.isoformat(),
+                     "fare_attributes": fare_attrs, "zones": zones, "fare_ids": fare_ids,
+                     "by_origin": dict(by_origin)}
+        raw = json.dumps(fare_pack, ensure_ascii=False, separators=(",", ":")).encode()
+        path = os.path.join(out, "fare.json.gz")
+        with gzip.open(path, "wb", compresslevel=6) as fh: fh.write(raw)
+        packs.append({"file": "fare.json.gz", "label": "מחירי נסיעה",
+                      "bytes": os.path.getsize(path), "raw_bytes": len(raw),
+                      "trips": 0, "stops": 0,
+                      "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()})
+        log("fare pack bytes", os.path.getsize(path), "rules", len(fare_rules))
 
     for i, p in enumerate(sorted(packs, key=lambda x: x["file"])):
         p["part"] = "a" if i < 600 else "b"  # release asset limit
@@ -195,6 +249,10 @@ def main():
              "routes": len(routes), "trips_in_window": len(trips),
              "stop_times_total": n_stop_times, "patterns": len(patterns),
              "services_in_window": len(services), "wheelchair_values": dict(wheelchair),
+             "rail_trips_in_window": rail_trips,
+             "stops_with_name_ar": sum(1 for s in stops.values() if s[6]),
+             "stops_with_name_en": sum(1 for s in stops.values() if s[7]),
+             "fare_attributes": len(fare_attrs), "fare_rules": len(fare_rules),
              "cities": len(city_trips), "packs": packs}
     with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f, ensure_ascii=False, indent=1)
